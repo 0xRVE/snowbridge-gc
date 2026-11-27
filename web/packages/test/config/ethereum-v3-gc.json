@@ -1,0 +1,61 @@
+{
+  "source": {
+    "ethereum": {
+      "endpoint": "ws://127.0.0.1:8546"
+    },
+    "contracts": {
+      "Gateway": null
+    },
+    "channel-id": "",
+    "beacon": {
+      "endpoint": "http://127.0.0.1:9596",
+      "stateServiceEndpoint": "http://127.0.0.1:8080",
+      "spec": {
+        "syncCommitteeSize": 512,
+        "slotsInEpoch": 32,
+        "epochsPerSyncCommitteePeriod": 256,
+        "forkVersions": {
+          "deneb": 0,
+          "electra": 0,
+          "fulu": 0,
+          "gloas": 0
+        }
+      },
+      "datastore": {
+        "location": "/tmp/snowbridge-v2/beaconstore-v3",
+        "maxEntries": 100
+      }
+    }
+  },
+  "sink": {
+    "parachain": {
+      "endpoint": "ws://127.0.0.1:11144",
+      "maxWatchedExtrinsics": 8,
+      "headerRedundancy": 20,
+      "heartbeat-secs": 45
+    },
+    "ss58Prefix": 42
+  },
+  "min-message-relayer-fee-wei": "0",
+  "tip": 0,
+  "ignoreNonces": [],
+  "deadNoncesPath": "/tmp/snowbridge-v2/ethereum-v3-gc-dead-nonces.json",
+  "ofac": {
+    "enabled": false,
+    "apiKey": ""
+  },
+  "gasEstimation": {
+    "enabled": false,
+    "binary-path": "../../../gas-estimator/target/release/snowbridge-gas-estimator",
+    "asset-hub-url": "ws://127.0.0.1:12144",
+    "bridge-hub-url": "ws://127.0.0.1:11144",
+    "service-fee-recipients": []
+  },
+  "getcash": {
+    "enabled": true,
+    "registry": "0x0000000000000000000000000000000000000000",
+    "routers": ["0x0000000000000000000000000000000000000000"],
+    "registry-deploy-block": 0,
+    "registry-log-chunk": 10000
+  }
+}

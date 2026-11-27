@@ -175,6 +175,9 @@ func (r *Relay) collectV2ForCatchUp(
 		if _, ok := nonceSet[ev.Nonce]; !ok {
 			continue
 		}
+		if !r.admitMessage(ctx, ev) {
+			continue
+		}
 		if !r.passesStaticFeeFloor(ev) && !v2PastMaxDelay(ev, executionBlockNumber) {
 			continue
 		}

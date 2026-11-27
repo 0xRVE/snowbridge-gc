@@ -1,0 +1,12 @@
+# Local override: run our own image, built from this fork, instead of Snowfork's published one.
+# Used by gc-westend.sh together with docker-compose.yml.
+x-gc: &gc
+  image: ${GC_IMAGE}
+  platform: ${GC_PLATFORM}
+
+services:
+  beacon-state-service: *gc
+  ethereum-v3: *gc
+  parachain-v3: *gc
+  parachain-v3-fastpath: *gc
+  reward: *gc

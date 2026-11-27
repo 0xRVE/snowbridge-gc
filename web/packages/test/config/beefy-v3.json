@@ -1,0 +1,19 @@
+{
+  "source": {
+    "polkadot": {
+      "endpoint": "ws://127.0.0.1:9944",
+      "heartbeat-secs": 45
+    }
+  },
+  "sink": {
+    "ethereum": {
+      "endpoint": "ws://127.0.0.1:8546",
+      "heartbeat-secs": 600
+    },
+    "contracts": {
+      "BeefyClient": null,
+      "Gateway": null,
+      "Multicall3": "0xcA11bde05977b3631167028862bE2a173976CA11"
+    }
+  }
+}

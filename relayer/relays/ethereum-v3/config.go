@@ -27,6 +27,8 @@ type Config struct {
 	// GasEstimation is optional dry-run profitability. service-fee-recipients here
 	// are also used for the static XCM service-fee decode when estimation is off.
 	GasEstimation gasestimator.Config `mapstructure:"gasEstimation"`
+	// Getcash restricts delivery to our own router messages. Off by default.
+	Getcash GetcashConfig `mapstructure:"getcash"`
 }
 
 type SourceConfig struct {
@@ -72,5 +74,5 @@ func (c Config) Validate() error {
 	if err != nil {
 		return fmt.Errorf("gas estimation config: %w", err)
 	}
-	return nil
+	return c.validateGetcash()
 }

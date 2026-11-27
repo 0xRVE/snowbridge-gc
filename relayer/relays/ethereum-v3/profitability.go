@@ -96,7 +96,7 @@ func (r *Relay) staticRewardWei(ev *contracts.GatewayOutboundMessageAccepted) *b
 // floor is skipped here: add_tip is only in the estimator's V2RewardWei, so a
 // RelayerFee-only check would drop tipped messages until max-delay.
 func (r *Relay) passesStaticFeeFloor(ev *contracts.GatewayOutboundMessageAccepted) bool {
-	if r.minMessageRelayerFee.Sign() <= 0 {
+	if r.isOurMessage(ev) || r.minMessageRelayerFee.Sign() <= 0 {
 		return true
 	}
 	if r.gasEstimator.Enabled() {
@@ -116,6 +116,9 @@ func (r *Relay) checkV2Profitable(
 	source string,
 	currentBlock uint64,
 ) (beneficiaries []string, econ *v2Economics, ok bool, err error) {
+	if r.isOurMessage(ev) {
+		return r.priceOurMessage(ctx, ev, inboundMsg, source)
+	}
 	pastDelay := v2PastMaxDelay(ev, currentBlock)
 	if !r.gasEstimator.Enabled() {
 		if !r.passesStaticFeeFloor(ev) {
@@ -213,6 +216,7 @@ func (r *Relay) pruneDeferred(pending []uint64) {
 	for _, n := range pending {
 		keep[n] = struct{}{}
 	}
+	r.forgetOurNonces(pending)
 	r.deferredMu.Lock()
 	defer r.deferredMu.Unlock()
 	for n := range r.deferredV2 {

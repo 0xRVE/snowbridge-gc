@@ -49,6 +49,7 @@ type Relay struct {
 	writer                  *parachain.ParachainWriter
 	headerCache             *ethereum.HeaderCache
 	ofac                    *ofac.OFAC
+	ours                    *oursFilter
 	chainID                 *big.Int
 	deadNonces              *error_tracking.DeadNonceStore
 	gasEstimator            *gasestimator.Estimator
@@ -260,6 +261,9 @@ func (r *Relay) Start(ctx context.Context, eg *errgroup.Group) error {
 		"minRelayerFeeWei":     r.minMessageRelayerFee.String(),
 		"serviceFeeRecipients": len(r.serviceFeeRecipients),
 	}).Info("relayer config")
+	if err := r.startOursFilter(ctx, r.ethconn.Client()); err != nil {
+		return err
+	}
 
 	log.WithField("gasEstimation", r.gasEstimator.Enabled()).Info("[instant-eth] ethereum-v3: tip + beacon catch-up; V2 gas-estimator optional; V1 tip piggyback always")
 
@@ -913,6 +917,9 @@ func (r *Relay) handleCandidateError(nonce uint64, err error) error {
 	if error_tracking.IsTransientError(err) {
 		return err
 	}
+	if r.alertOurCandidateError(nonce, err) {
+		return nil
+	}
 	log.WithError(err).WithField("nonce", nonce).Warn("[instant-eth] Non-transient candidate error, marking nonce dead")
 	if markErr := r.deadNonces.MarkDead(nonce, err.Error()); markErr != nil {
 		log.WithError(markErr).WithField("nonce", nonce).Error("[instant-eth] failed to persist dead-nonce record")
@@ -1083,6 +1090,9 @@ func (r *Relay) doScanAndBatchRelay(ctx context.Context, checkpoint api.Finalize
 				break
 			}
 			if _, ok := nonceSet[ev.Nonce]; !ok {
+				continue
+			}
+			if !r.admitMessage(ctx, ev) {
 				continue
 			}
 			if !r.passesStaticFeeFloor(ev) && !v2PastMaxDelay(ev, executionBlockNumber) {
