@@ -1051,6 +1051,7 @@ func (r *Relay) doScanAndBatchRelay(ctx context.Context, checkpoint api.Finalize
 
 	paraNonces = r.filterSkippedNonces(paraNonces)
 	r.pruneDeferred(paraNonces)
+	paraNonces = r.withoutForeign(paraNonces)
 	now := time.Now()
 
 	log.WithFields(log.Fields{
@@ -1099,7 +1100,7 @@ func (r *Relay) doScanAndBatchRelay(ctx context.Context, checkpoint api.Finalize
 				log.WithField("nonce", ev.Nonce).Debug("[instant-eth] RelayerFee+serviceFee below static floor; ignoring")
 				continue
 			}
-			if r.isDeferred(ev.Nonce, now) && !v2PastMaxDelay(ev, executionBlockNumber) {
+			if r.deferralHolds(ev, now, executionBlockNumber) {
 				continue
 			}
 
@@ -1374,6 +1375,7 @@ func (r *Relay) doScanAndBatchRelay(ctx context.Context, checkpoint api.Finalize
 		if _, stillUnprocessed := unprocessedAfterSubmit[ev.Nonce]; stillUnprocessed {
 			failedNonces = append(failedNonces, ev.Nonce)
 			log.WithField("nonce", ev.Nonce).Warn("[instant-eth] Message submission failed (inner item failed)")
+			r.ourDeliveryFailed(ev.Nonce, "the submit failed inside force_batch")
 		} else {
 			succeededCount++
 			log.WithField("nonce", ev.Nonce).Info("[instant-eth] Message successfully processed")

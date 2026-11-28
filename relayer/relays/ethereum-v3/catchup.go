@@ -144,7 +144,7 @@ func (r *Relay) collectV2ForCatchUp(
 	if err != nil {
 		return nil, err
 	}
-	paraNonces = r.filterSkippedNonces(paraNonces)
+	paraNonces = r.withoutForeign(r.filterSkippedNonces(paraNonces))
 	if len(paraNonces) == 0 {
 		return nil, nil
 	}
@@ -181,7 +181,7 @@ func (r *Relay) collectV2ForCatchUp(
 		if !r.passesStaticFeeFloor(ev) && !v2PastMaxDelay(ev, executionBlockNumber) {
 			continue
 		}
-		if r.isDeferred(ev.Nonce, now) && !v2PastMaxDelay(ev, executionBlockNumber) {
+		if r.deferralHolds(ev, now, executionBlockNumber) {
 			continue
 		}
 

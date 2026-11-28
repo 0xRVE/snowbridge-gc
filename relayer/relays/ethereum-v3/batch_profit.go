@@ -82,12 +82,13 @@ func (r *Relay) selectProfitableBatch(ctx context.Context, calls []batchCall) ([
 				"dryRunError":   gasEstimateErr(dry.DryRunError),
 				"dryRunSuccess": dry.DryRunSuccess,
 			}
-			if calls[i].v2 != nil {
-				fields["nonce"] = calls[i].v2.nonce
-			}
 			if i < len(dry.Items) {
 				fields["itemSuccess"] = dry.Items[i].Success
 				fields["itemError"] = gasEstimateErr(dry.Items[i].Error)
+			}
+			if calls[i].v2 != nil {
+				fields["nonce"] = calls[i].v2.nonce
+				r.ourDeliveryFailed(calls[i].v2.nonce, fmt.Sprintf("failed the force_batch dry-run: %v", fields["itemError"]))
 			}
 			log.WithFields(fields).Info("[instant-eth] dropping inner call that failed the batch dry-run")
 		}

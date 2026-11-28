@@ -8,12 +8,14 @@ import (
 	"math/big"
 	"sort"
 	"sync"
+	"time"
 
 	goeth "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 	log "github.com/sirupsen/logrus"
 	"github.com/snowfork/snowbridge/relayer/chain/parachain"
 	"github.com/snowfork/snowbridge/relayer/contracts"
@@ -25,11 +27,20 @@ const (
 	eventOursCheckFailed    = "getcash_ours_check_failed"
 	eventOursDryRunFailed   = "getcash_ours_dry_run_failed"
 	eventOursCandidateError = "getcash_ours_candidate_error"
+	eventOursDeliveryFailed = "getcash_ours_delivery_failed"
 
 	defaultRegistryLogChunk = 10_000
+
+	// A message of ours that keeps failing waits twice as long after each failure, so it costs
+	// at most one batch fee an hour and does not hold a batch slot meanwhile.
+	ourFirstRetry = 2 * time.Minute
+	ourMaxRetry   = time.Hour
 )
 
-var relayerChangedTopic = crypto.Keccak256Hash([]byte("RelayerChanged(address)"))
+var (
+	relayerChangedTopic = crypto.Keccak256Hash([]byte("RelayerChanged(address)"))
+	relayerSelector     = crypto.Keccak256([]byte("relayer()"))[:4]
+)
 
 // GetcashConfig switches the "ours only" mode: deliver only messages a router sent in a
 // transaction signed by the registry's trigger key, and skip every other message.
@@ -89,6 +100,8 @@ func requireAddress(name, value string) error {
 type oursChain interface {
 	CallContext(ctx context.Context, result interface{}, method string, args ...interface{}) error
 	FilterLogs(ctx context.Context, q goeth.FilterQuery) ([]ethtypes.Log, error)
+	CallContract(ctx context.Context, msg goeth.CallMsg, blockNumber *big.Int) ([]byte, error)
+	HeaderByNumber(ctx context.Context, number *big.Int) (*ethtypes.Header, error)
 }
 
 type keyChange struct {
@@ -123,11 +136,14 @@ type oursFilter struct {
 	logChunk    uint64
 
 	historyMu sync.Mutex
-	changes   []keyChange
-	nextBlock uint64 // first block whose RelayerChanged logs are not in changes yet
+	changes   []keyChange // checked against the registry's relayer()
+	nextBlock uint64      // first block whose RelayerChanged logs are not in changes yet
+	read      []keyChange // read after nextBlock, not checked yet
+	readNext  uint64      // first block not read yet
 
 	verdictsMu sync.Mutex
 	verdicts   map[uint64]bool // by nonce; only answers that came without an error
+	failures   map[uint64]uint // by nonce of ours, for the retry back-off
 }
 
 func newOursFilter(cfg GetcashConfig, chain oursChain, chainID *big.Int) *oursFilter {
@@ -139,7 +155,9 @@ func newOursFilter(cfg GetcashConfig, chain oursChain, chainID *big.Int) *oursFi
 		chainID:     chainID,
 		logChunk:    cfg.RegistryLogChunk,
 		nextBlock:   cfg.RegistryDeployBlock,
+		readNext:    cfg.RegistryDeployBlock,
 		verdicts:    make(map[uint64]bool),
+		failures:    make(map[uint64]uint),
 	}
 	if f.logChunk == 0 {
 		f.logChunk = defaultRegistryLogChunk
@@ -201,6 +219,33 @@ func (f *oursFilter) forgetSettled(pending []uint64) {
 			delete(f.verdicts, n)
 		}
 	}
+	for n := range f.failures {
+		if _, ok := keep[n]; !ok && n <= highest {
+			delete(f.failures, n)
+		}
+	}
+}
+
+// withoutForeign drops the nonces already answered as not ours, so they cost no event lookups.
+func (f *oursFilter) withoutForeign(nonces []uint64) []uint64 {
+	f.verdictsMu.Lock()
+	defer f.verdictsMu.Unlock()
+	out := make([]uint64, 0, len(nonces))
+	for _, n := range nonces {
+		if ours, known := f.verdicts[n]; known && !ours {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func (f *oursFilter) nextRetry(nonce uint64) time.Duration {
+	f.verdictsMu.Lock()
+	defer f.verdictsMu.Unlock()
+	shift := min(f.failures[nonce], 5)
+	f.failures[nonce]++
+	return min(ourFirstRetry<<shift, ourMaxRetry)
 }
 
 func (f *oursFilter) verdict(ctx context.Context, ev *contracts.GatewayOutboundMessageAccepted) (bool, error) {
@@ -275,19 +320,56 @@ func (f *oursFilter) triggerKeyAt(ctx context.Context, block uint64, txIndex uin
 	return key, found, nil
 }
 
-// refreshLocked reads the RelayerChanged logs up to and including upTo. A failed chunk
-// leaves the history as it was, so the next call retries from the same block.
+// refreshLocked reads the RelayerChanged logs up to the finalized head, or upTo if that is
+// later. A node can answer getLogs successfully but incompletely, so the history only grows
+// once its last key matches the registry's relayer() at the last block read; it is read
+// again otherwise. A failed chunk keeps the chunks before it for the next call.
 func (f *oursFilter) refreshLocked(ctx context.Context, upTo uint64) error {
-	for f.nextBlock <= upTo {
-		end := min(f.nextBlock+f.logChunk-1, upTo)
-		changes, err := f.registryChanges(ctx, f.nextBlock, end)
+	if upTo < f.nextBlock {
+		return nil
+	}
+	head, err := f.chain.HeaderByNumber(ctx, big.NewInt(int64(rpc.FinalizedBlockNumber)))
+	if err != nil {
+		return fmt.Errorf("fetch the finalized head: %w", err)
+	}
+	end := max(upTo, head.Number.Uint64())
+	for f.readNext <= end {
+		to := min(f.readNext+f.logChunk-1, end)
+		changes, err := f.registryChanges(ctx, f.readNext, to)
 		if err != nil {
 			return err
 		}
-		f.changes = append(f.changes, changes...)
-		f.nextBlock = end + 1
+		f.read = append(f.read, changes...)
+		f.readNext = to + 1
 	}
+
+	last := f.readNext - 1
+	current, err := f.relayerAt(ctx, last)
+	if err != nil {
+		return err
+	}
+	var logged common.Address
+	if history := append(f.changes[:len(f.changes):len(f.changes)], f.read...); len(history) > 0 {
+		logged = history[len(history)-1].key
+	}
+	if logged != current {
+		f.read, f.readNext = nil, f.nextBlock
+		return fmt.Errorf("RelayerChanged logs up to block %d end with %s but relayer() there is %s; reading them again", last, logged.Hex(), current.Hex())
+	}
+	f.changes = append(f.changes, f.read...)
+	f.read, f.nextBlock = nil, f.readNext
 	return nil
+}
+
+func (f *oursFilter) relayerAt(ctx context.Context, block uint64) (common.Address, error) {
+	out, err := f.chain.CallContract(ctx, goeth.CallMsg{To: &f.registry, Data: relayerSelector}, new(big.Int).SetUint64(block))
+	if err != nil {
+		return common.Address{}, fmt.Errorf("call relayer() at block %d: %w", block, err)
+	}
+	if len(out) != 32 {
+		return common.Address{}, fmt.Errorf("relayer() at block %d returned %d bytes", block, len(out))
+	}
+	return common.BytesToAddress(out), nil
 }
 
 // registryChanges returns the registry's RelayerChanged logs in [from, to], ordered. Logs
@@ -418,13 +500,38 @@ func ourEconomics(ev *contracts.GatewayOutboundMessageAccepted) *v2Economics {
 }
 
 // alertOurCandidateError reports whether err was handled for one of our messages: it is
-// alerted and the nonce stays pending instead of being dead-lettered.
+// alerted and retried later instead of being dead-lettered. With the mode on every candidate
+// passed admitMessage, so it is ours even when a scan has forgotten the answer since.
 func (r *Relay) alertOurCandidateError(nonce uint64, err error) bool {
-	if r.ours == nil || !r.ours.isOur(nonce) {
+	if r.ours == nil {
 		return false
 	}
 	alertOurs(eventOursCandidateError, nonce, err.Error())
+	r.deferNonce(nonce, time.Now().Add(r.ours.nextRetry(nonce)))
 	return true
+}
+
+// ourDeliveryFailed alerts and backs off a message of ours that failed inside a force_batch
+// or its dry-run, instead of retrying it, and paying for it, every round.
+func (r *Relay) ourDeliveryFailed(nonce uint64, reason string) {
+	if r.ours == nil || !r.ours.isOur(nonce) {
+		return
+	}
+	alertOurs(eventOursDeliveryFailed, nonce, reason)
+	r.deferNonce(nonce, time.Now().Add(r.ours.nextRetry(nonce)))
+}
+
+// deferralHolds is upstream's rule, a deferral ends at max delay, except for our messages,
+// whose back-off holds however old they are.
+func (r *Relay) deferralHolds(ev *contracts.GatewayOutboundMessageAccepted, now time.Time, currentBlock uint64) bool {
+	return r.isDeferred(ev.Nonce, now) && (r.isOurMessage(ev) || !v2PastMaxDelay(ev, currentBlock))
+}
+
+func (r *Relay) withoutForeign(nonces []uint64) []uint64 {
+	if r.ours == nil {
+		return nonces
+	}
+	return r.ours.withoutForeign(nonces)
 }
 
 func alertOurs(event string, nonce uint64, reason string) {

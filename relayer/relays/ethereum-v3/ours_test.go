@@ -15,12 +15,14 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	goeth "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/rpc"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
@@ -56,14 +58,21 @@ type fakeChain struct {
 
 	// looseFilter makes FilterLogs ignore the query, as a careless node might.
 	looseFilter bool
+	// lagFrom makes FilterLogs return no logs from this block on, as a lagging node behind a
+	// load balancer might, without an error. Zero is off.
+	lagFrom uint64
 	// mutateRPC edits the transaction JSON a node would return.
 	mutateRPC func(m map[string]any)
+	// finalized is the finalized head; zero leaves every refresh at the message's block.
+	finalized uint64
 
-	txErr  error
-	logErr error
+	txErr   error
+	logErr  error
+	callErr error
 
 	txFetches int
 	queries   []goeth.FilterQuery
+	calls     []uint64
 }
 
 func blockHashOf(block uint64) common.Hash { return common.BigToHash(new(big.Int).SetUint64(block)) }
@@ -111,6 +120,9 @@ func (c *fakeChain) FilterLogs(_ context.Context, q goeth.FilterQuery) ([]ethtyp
 	}
 	var out []ethtypes.Log
 	for _, l := range c.logs {
+		if c.lagFrom != 0 && l.BlockNumber >= c.lagFrom {
+			continue
+		}
 		if !c.looseFilter {
 			if l.BlockNumber < q.FromBlock.Uint64() || l.BlockNumber > q.ToBlock.Uint64() {
 				continue
@@ -125,6 +137,40 @@ func (c *fakeChain) FilterLogs(_ context.Context, q goeth.FilterQuery) ([]ethtyp
 		out = append(out, l)
 	}
 	return out, nil
+}
+
+// CallContract answers relayer() from every well-formed RelayerChanged log, whatever FilterLogs shows.
+func (c *fakeChain) CallContract(_ context.Context, msg goeth.CallMsg, blockNumber *big.Int) ([]byte, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if *msg.To != testRegistry || !slices.Equal(msg.Data, relayerSelector) {
+		return nil, fmt.Errorf("unexpected call to %s", msg.To.Hex())
+	}
+	c.calls = append(c.calls, blockNumber.Uint64())
+	if c.callErr != nil {
+		return nil, c.callErr
+	}
+	var last *keyChange
+	for _, l := range c.logs {
+		if l.Address != testRegistry || len(l.Topics) != 1 || l.Topics[0] != relayerChangedTopic || len(l.Data) != 32 || l.BlockNumber > blockNumber.Uint64() {
+			continue
+		}
+		change := keyChange{block: l.BlockNumber, txIndex: l.TxIndex, logIndex: l.Index, key: common.BytesToAddress(l.Data)}
+		if last == nil || last.before(change) {
+			last = &change
+		}
+	}
+	if last == nil {
+		return make([]byte, 32), nil
+	}
+	return common.LeftPadBytes(last.key.Bytes(), 32), nil
+}
+
+func (c *fakeChain) HeaderByNumber(_ context.Context, number *big.Int) (*ethtypes.Header, error) {
+	if number.Int64() != int64(rpc.FinalizedBlockNumber) {
+		return nil, fmt.Errorf("unexpected header request for %s", number)
+	}
+	return &ethtypes.Header{Number: new(big.Int).SetUint64(c.finalized)}, nil
 }
 
 type world struct {
@@ -526,11 +572,61 @@ func TestFailedChunkKeepsEarlierChunks(t *testing.T) {
 
 	w.filter.chain = &failingLogs{fakeChain: w.chain, failFrom: 8}
 	assert.False(t, w.filter.isOurs(context.Background(), ev))
-	assert.Equal(t, uint64(8), w.filter.nextBlock, "the first chunk is kept")
-	require.Len(t, w.filter.changes, 2)
+	assert.Equal(t, uint64(8), w.filter.readNext, "the first chunk is kept")
+	assert.Equal(t, uint64(testDeployBlock), w.filter.nextBlock, "but not used before it is checked")
+	require.Len(t, w.filter.read, 2)
 
 	w.filter.chain = w.chain
 	assert.True(t, w.filter.isOurs(context.Background(), ev))
+	assert.Equal(t, [][2]uint64{{5, 7}, {8, 10}, {11, 12}}, queryRanges(w.chain), "the retry starts after the kept chunk")
+}
+
+// A node behind a load balancer can answer getLogs successfully but without the newest
+// rotation. Kept, the history would refuse the new key's messages until a restart.
+func TestIncompleteLogsAreReadAgain(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	w.rotate(30, 1, 0, w.keyB)
+	w.chain.lagFrom = 20
+	ev := w.fromRouter(w.keyB, 31, 0)
+
+	assert.False(t, w.filter.isOurs(ctx, ev))
+	assert.False(t, w.filter.isOurs(ctx, w.fromRouter(w.keyA, 31, 1)), "nor is the old key's")
+	assert.Equal(t, uint64(testDeployBlock), w.filter.nextBlock)
+	assert.Empty(t, w.filter.read, "the unchecked logs are dropped")
+
+	w.chain.lagFrom = 0
+	assert.True(t, w.filter.isOurs(ctx, ev), "the failed check was not remembered")
+	assert.Equal(t, uint64(32), w.filter.nextBlock)
+}
+
+func TestHistoryIsReadToTheFinalizedHeadAndCheckedThere(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	w.chain.finalized = 40
+	w.rotate(35, 0, 0, w.keyB)
+
+	assert.True(t, w.filter.isOurs(ctx, w.fromRouter(w.keyA, 10, 0)))
+	assert.Equal(t, [][2]uint64{{5, 40}}, queryRanges(w.chain))
+	assert.Equal(t, []uint64{40}, w.chain.calls, "relayer() is read at a recent block, whose state every node keeps")
+
+	assert.True(t, w.filter.isOurs(ctx, w.fromRouter(w.keyB, 36, 0)))
+	assert.Len(t, w.chain.queries, 1, "a block below the head needs no new read")
+}
+
+func TestRelayerCallErrorIsNotOursAndKeepsTheReadLogs(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	ev := w.fromRouter(w.keyA, 10, 0)
+
+	w.chain.callErr = errors.New("missing trie node")
+	assert.False(t, w.filter.isOurs(ctx, ev))
+	assert.Equal(t, uint64(testDeployBlock), w.filter.nextBlock)
+
+	w.chain.callErr = nil
+	assert.True(t, w.filter.isOurs(ctx, ev))
+	assert.Len(t, w.chain.queries, 1, "only the check is repeated")
+	assert.Equal(t, []uint64{10, 10}, w.chain.calls)
 }
 
 func TestForeignWrongTopicAndOutOfRangeLogsAreIgnored(t *testing.T) {
@@ -910,12 +1006,82 @@ func TestOurCandidateErrorsAreAlertedNotDeadLettered(t *testing.T) {
 	require.NoError(t, r.handleCandidateError(ours.Nonce, permanent))
 	assert.False(t, r.deadNonces.IsDead(ours.Nonce))
 	assert.Equal(t, []string{eventOursCandidateError}, errorEvents(hook))
+	assert.True(t, r.isDeferred(ours.Nonce, time.Now()), "backed off, not retried every round")
 
-	require.NoError(t, r.handleCandidateError(ours.Nonce+100, permanent))
-	assert.True(t, r.deadNonces.IsDead(ours.Nonce+100), "a message that is not ours is dead-lettered as upstream does")
+	r.pruneDeferred([]uint64{ours.Nonce + 1})
+	require.False(t, r.isOurMessage(ours), "a scan forgot the answer while catch-up still held the candidate")
+	require.NoError(t, r.handleCandidateError(ours.Nonce, permanent))
+	assert.False(t, r.deadNonces.IsDead(ours.Nonce), "with the mode on every candidate passed the gate, so it is still ours")
 
 	transient := errors.New("connection timeout")
 	require.Error(t, r.handleCandidateError(ours.Nonce, fmt.Errorf("gas estimation: %w", transient)), "transient errors still propagate")
+}
+
+func TestOurFailuresBackOffUpToAnHour(t *testing.T) {
+	w := newWorld(t)
+	ours := w.fromRouter(w.keyA, 10, 0)
+	require.True(t, w.filter.isOurs(context.Background(), ours))
+
+	var got []time.Duration
+	for range 8 {
+		got = append(got, w.filter.nextRetry(ours.Nonce))
+	}
+	m := time.Minute
+	assert.Equal(t, []time.Duration{2 * m, 4 * m, 8 * m, 16 * m, 32 * m, time.Hour, time.Hour, time.Hour}, got)
+
+	w.filter.forgetSettled([]uint64{ours.Nonce + 1})
+	w.filter.verdictsMu.Lock()
+	defer w.filter.verdictsMu.Unlock()
+	assert.NotContains(t, w.filter.failures, ours.Nonce, "settled nonces are forgotten")
+}
+
+func TestOurFailedDeliveryIsAlertedAndHeldBackPastMaxDelay(t *testing.T) {
+	w := newWorld(t)
+	r := newOursRelay(w, &Config{})
+	ctx := context.Background()
+	hook := captureLogs(t)
+	ours := w.fromRouter(w.keyA, 10, 0)
+	stranger := w.fromRouter(w.other, 10, 1)
+	require.True(t, r.admitMessage(ctx, ours))
+	require.False(t, r.admitMessage(ctx, stranger))
+	const longAfter = 1_000_000
+	require.True(t, v2PastMaxDelay(ours, longAfter))
+
+	now := time.Now()
+	r.ourDeliveryFailed(ours.Nonce, "the submit failed inside force_batch")
+	r.ourDeliveryFailed(stranger.Nonce, "the submit failed inside force_batch")
+	assert.Equal(t, []string{eventOursDeliveryFailed}, errorEvents(hook), "only ours is alerted")
+	assert.False(t, r.isDeferred(stranger.Nonce, now), "and only ours is backed off")
+
+	assert.True(t, r.deferralHolds(ours, now, longAfter), "however old")
+	assert.False(t, r.deferralHolds(ours, now.Add(ourFirstRetry+time.Second), longAfter), "until the back-off ends")
+
+	r.deferNonce(stranger.Nonce, now.Add(time.Hour))
+	assert.False(t, r.deferralHolds(stranger, now, longAfter), "upstream: a deferral ends at max delay")
+	assert.True(t, r.deferralHolds(stranger, now, 11))
+}
+
+func TestSwitchOffNeitherBacksOffNorDropsNonces(t *testing.T) {
+	w := newWorld(t)
+	r := NewRelay(&Config{}, nil)
+	ev := w.fromRouter(w.keyA, 10, 0)
+
+	r.ourDeliveryFailed(ev.Nonce, "failed")
+	assert.False(t, r.isDeferred(ev.Nonce, time.Now()))
+	assert.Equal(t, []uint64{1, 2}, r.withoutForeign([]uint64{1, 2}))
+}
+
+func TestNoncesAnsweredAsNotOursCostNoEventLookups(t *testing.T) {
+	w := newWorld(t)
+	r := newOursRelay(w, &Config{})
+	ctx := context.Background()
+	ours := w.fromRouter(w.keyA, 10, 0)
+	stranger := w.fromRouter(w.other, 10, 1)
+	require.True(t, r.admitMessage(ctx, ours))
+	require.False(t, r.admitMessage(ctx, stranger))
+	unknown := stranger.Nonce + 1
+
+	assert.Equal(t, []uint64{ours.Nonce, unknown}, r.withoutForeign([]uint64{ours.Nonce, stranger.Nonce, unknown}))
 }
 
 func TestOurDryRunVerdicts(t *testing.T) {
@@ -1013,17 +1179,7 @@ func TestNotOursIsSkippedBeforeAnyCandidateWork(t *testing.T) {
 		{"catchup.go", "collectV2ForCatchUp"},
 	} {
 		t.Run(tt.fn, func(t *testing.T) {
-			fset := token.NewFileSet()
-			file, err := parser.ParseFile(fset, tt.file, nil, 0)
-			require.NoError(t, err)
-
-			var fn *ast.FuncDecl
-			for _, d := range file.Decls {
-				if f, ok := d.(*ast.FuncDecl); ok && f.Name.Name == tt.fn {
-					fn = f
-				}
-			}
-			require.NotNil(t, fn)
+			fn := parseFunc(t, tt.file, tt.fn)
 
 			var gate token.Pos
 			var firstCandidateWork token.Pos
@@ -1054,6 +1210,48 @@ func TestNotOursIsSkippedBeforeAnyCandidateWork(t *testing.T) {
 			assert.Less(t, int(gate), int(firstCandidateWork), "the gate must come before any candidate work")
 		})
 	}
+}
+
+// Both loops drop the nonces answered as not ours before looking up events, and defer through
+// deferralHolds, which keeps our back-off past max delay.
+func TestScanLoopsUseTheOursHooks(t *testing.T) {
+	for _, tt := range []struct{ file, fn string }{
+		{"main.go", "doScanAndBatchRelay"},
+		{"catchup.go", "collectV2ForCatchUp"},
+	} {
+		t.Run(tt.fn, func(t *testing.T) {
+			fn := parseFunc(t, tt.file, tt.fn)
+			drop, lookup := firstCall(fn, "withoutForeign"), firstCall(fn, "findEvents")
+			require.NotZero(t, drop, "withoutForeign is missing")
+			require.NotZero(t, lookup)
+			assert.Less(t, int(drop), int(lookup))
+			assert.NotZero(t, firstCall(fn, "deferralHolds"))
+			assert.Zero(t, firstCall(fn, "isDeferred"), "a direct isDeferred would end our back-off at max delay")
+		})
+	}
+}
+
+func parseFunc(t *testing.T, path, name string) *ast.FuncDecl {
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	require.NoError(t, err)
+	for _, d := range file.Decls {
+		if f, ok := d.(*ast.FuncDecl); ok && f.Name.Name == name {
+			return f
+		}
+	}
+	t.Fatalf("%s not found in %s", name, path)
+	return nil
+}
+
+func firstCall(fn *ast.FuncDecl, name string) token.Pos {
+	var first token.Pos
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok && selectorName(call) == name && (first == 0 || call.Pos() < first) {
+			first = call.Pos()
+		}
+		return true
+	})
+	return first
 }
 
 func selectorName(call *ast.CallExpr) string {
